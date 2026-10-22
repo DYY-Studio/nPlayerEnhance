@@ -159,7 +159,9 @@ static void hook_setFrameInterval(id self, SEL _cmd, NSInteger interval) {
 
 static NSString *const kScaleKernelPrefKey = @"PPVideoScaleKernel";
 static NSString *const kScaleKernelUpPrefKey = @"PPVideoScaleKernelUpscale";
-static NSString *const kAntiRingingPrefKey = @"PPVideoAntiRinging";
+static NSString *const kAntiRingingDownPrefKey = @"PPVideoAntiRinging";
+static NSString *const kAntiRingingUpPrefKey = @"PPVideoAntiRingingUpscale";
+static NSString *const kAntiAliasingPrefKey = @"PPVideoAntiAliasing";
 
 /* The app adds a private UISwitch helper; it is not in the SDK. */
 @interface UIControl (nPlayerEnhance)
@@ -248,31 +250,103 @@ static NSString *NPTitleScaleKernelUp(void) {
     return value ?: table[@"en"];
 }
 
-static NSString *NPTitleAntiRinging(void) {
+static NSString *NPTitleAntiRingingDown(void) {
     static NSDictionary<NSString *, NSString *> *table = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         table = @{
-            @"en": @"Anti-Ringing",
-            @"zh-Hans": @"抗振铃",
-            @"zh-Hant": @"抗振鈴",
-            @"ja": @"リンギング抑制",
-            @"ko": @"링잉 억제",
-            @"de": @"Ringartefakte",
-            @"fr": @"Anti-résonance",
-            @"es": @"Antirretumbo",
-            @"ru": @"Подавление звона",
-            @"ar": @"منع الرنين",
+            @"en": @"Anti-Ringing (Downscaling)",
+            @"zh-Hans": @"抗振铃（缩小）",
+            @"zh-Hant": @"抗振鈴（縮小）",
+            @"ja": @"リンギング抑制（縮小）",
+            @"ko": @"링잉 억제 (축소)",
+            @"de": @"Ringartefakte (Verkleinern)",
+            @"fr": @"Anti-résonance (réduction)",
+            @"es": @"Antirretumbo (reducción)",
+            @"ru": @"Подавление звона (уменьшение)",
+            @"ar": @"منع الرنين (تصغير)",
         };
     });
     NSString *value = table[NPLanguageCode()];
     return value ?: table[@"en"];
 }
 
+static NSString *NPTitleAntiRingingUp(void) {
+    static NSDictionary<NSString *, NSString *> *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"en": @"Anti-Ringing (Upscaling)",
+            @"zh-Hans": @"抗振铃（放大）",
+            @"zh-Hant": @"抗振鈴（放大）",
+            @"ja": @"リンギング抑制（拡大）",
+            @"ko": @"링잉 억제 (확대)",
+            @"de": @"Ringartefakte (Vergrößern)",
+            @"fr": @"Anti-résonance (agrandissement)",
+            @"es": @"Antirretumbo (escalado)",
+            @"ru": @"Подавление звона (увеличение)",
+            @"ar": @"منع الرنين (تكبير)",
+        };
+    });
+    NSString *value = table[NPLanguageCode()];
+    return value ?: table[@"en"];
+}
+
+static NSString *NPTitleAntiAliasing(void) {
+    static NSDictionary<NSString *, NSString *> *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"en": @"Anti-Aliasing",
+            @"zh-Hans": @"抗锯齿",
+            @"zh-Hant": @"抗鋸齒",
+            @"ja": @"アンチエイリアス",
+            @"ko": @"안티 앨리어싱",
+            @"de": @"Kantenglättung",
+            @"fr": @"Anti-crénelage",
+            @"es": @"Suavizado de bordes",
+            @"ru": @"Сглаживание",
+            @"ar": @"إزالة التسنن",
+        };
+    });
+    NSString *value = table[NPLanguageCode()];
+    return value ?: table[@"en"];
+}
+
+/* Three levels rather than a switch, because the choice is a trade-off. The
+ * names are ours: the app's own string table has no word for these. */
+static NSString *AntiAliasingName(NSInteger level) {
+    static NSDictionary<NSString *, NSArray<NSString *> *> *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"en": @[@"Off", @"Balance", @"Quality"],
+            @"zh-Hans": @[@"关", @"平衡", @"质量"],
+            @"zh-Hant": @[@"關", @"平衡", @"品質"],
+            @"ja": @[@"オフ", @"バランス", @"高画質"],
+            @"ko": @[@"끔", @"균형", @"고품질"],
+            @"de": @[@"Aus", @"Ausgewogen", @"Qualität"],
+            @"fr": @[@"Désactivé", @"Équilibré", @"Qualité"],
+            @"es": @[@"Desactivado", @"Equilibrado", @"Calidad"],
+            @"ru": @[@"Выкл.", @"Баланс", @"Качество"],
+            @"ar": @[@"إيقاف", @"متوازن", @"جودة"],
+        };
+    });
+    NSArray<NSString *> *names = table[NPLanguageCode()] ?: table[@"en"];
+    if (level < 0 || level >= (NSInteger)[names count]) {
+        level = 0;
+    }
+    return names[(NSUInteger)level];
+}
+
 /* The app's own single-choice sub-pages (Color Space, Deinterlacing) use plain
  * SettingsBaseController: alloc/init + setItems: + setTitle:. That class has no
- * grouped section header band, which is why they show no blank strip on top. */
-static void PushScaleKernelPage(id host, NSString *key, NSString *title) {
+ * grouped section header band, which is why they show no blank strip on top.
+ *
+ * `names` is indexed by the stored value, so one page builder serves both the
+ * kernel lists and the three anti-aliasing levels. */
+static void PushChoicePage(id host, NSString *key, NSString *title,
+                           NSArray<NSString *> *names) {
     UINavigationController *navigationController = [host navigationController];
     Class controllerClass = objc_getClass("SettingsBaseController");
     if (!navigationController || !controllerClass
@@ -282,17 +356,17 @@ static void PushScaleKernelPage(id host, NSString *key, NSString *title) {
 
     __weak id weakHost = host;
     NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
-    for (NSInteger kernel = 0; kernel <= 8; kernel++) {
+    for (NSInteger choice = 0; choice < (NSInteger)[names count]; choice++) {
         NSMutableDictionary *row = [NSMutableDictionary dictionary];
-        row[@"Title"] = ScaleKernelName(kernel);
+        row[@"Title"] = names[(NSUInteger)choice];
         row[@"CellHandler"] = ^(UITableView *tableView, UITableViewCell *cell) {
-            cell.accessoryType = ConfiguredKernel(key) == kernel ? UITableViewCellAccessoryCheckmark
+            cell.accessoryType = ConfiguredKernel(key) == choice ? UITableViewCellAccessoryCheckmark
                                                                 : UITableViewCellAccessoryNone;
         };
         row[@"SelectionHandler"] = ^(UITableView *tableView, NSDictionary *item) {
             NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-            if (kernel > 0) {
-                [defaults setInteger:kernel forKey:key];
+            if (choice > 0) {
+                [defaults setInteger:choice forKey:key];
             } else {
                 [defaults removeObjectForKey:key];
             }
@@ -310,6 +384,23 @@ static void PushScaleKernelPage(id host, NSString *key, NSString *title) {
     ((void (*)(id, SEL, id))objc_msgSend)(page, @selector(setItems:), items);
     ((void (*)(id, SEL, id))objc_msgSend)(page, @selector(setTitle:), title);
     [navigationController pushViewController:page animated:YES];
+}
+
+static NSArray<NSString *> *ScaleKernelNames(void) {
+    static NSArray<NSString *> *names = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray<NSString *> *list = [NSMutableArray array];
+        for (NSInteger kernel = 0; kernel <= 8; kernel++) {
+            [list addObject:ScaleKernelName(kernel)];
+        }
+        names = [list copy];
+    });
+    return names;
+}
+
+static void PushScaleKernelPage(id host, NSString *key, NSString *title) {
+    PushChoicePage(host, key, title, ScaleKernelNames());
 }
 
 static void (*orig_ppRefresh)(id, SEL);
@@ -376,25 +467,47 @@ static void hook_ppRefresh(id self, SEL _cmd) {
     [items addObject:up];
 
     /* Same shape the app uses for its own switch row: build the UISwitch in
-     * the cell handler, attach it as the accessory, and turn selection off. */
-    NSMutableDictionary *ring = [NSMutableDictionary dictionary];
-    ring[@"Title"] = NPTitleAntiRinging();
-    ring[@"CellHandler"] = ^(UITableView *tableView, UITableViewCell *cell) {
-        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
-        toggle.on = ConfiguredKernel(kAntiRingingPrefKey) != 0;
-        [toggle addActionHandler:^(UISwitch *sender) {
-            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-            if (sender.isOn) {
-                [defaults setInteger:1 forKey:kAntiRingingPrefKey];
-            } else {
-                [defaults removeObjectForKey:kAntiRingingPrefKey];
-            }
-            [defaults synchronize];
-        } forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+     * the cell handler, attach it as the accessory, and turn selection off.
+     * One builder, because the two directions differ only in which key they
+     * write. */
+    NSArray<NSString *> *ringTitles = @[NPTitleAntiRingingDown(), NPTitleAntiRingingUp()];
+    NSArray<NSString *> *ringKeyList = @[kAntiRingingDownPrefKey, kAntiRingingUpPrefKey];
+    for (NSUInteger side = 0; side < 2; side++) {
+        NSString *key = ringKeyList[side];
+        NSMutableDictionary *ring = [NSMutableDictionary dictionary];
+        ring[@"Title"] = ringTitles[side];
+        ring[@"CellHandler"] = ^(UITableView *tableView, UITableViewCell *cell) {
+            UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+            toggle.on = ConfiguredKernel(key) != 0;
+            [toggle addActionHandler:^(UISwitch *sender) {
+                NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+                if (sender.isOn) {
+                    [defaults setInteger:1 forKey:key];
+                } else {
+                    [defaults removeObjectForKey:key];
+                }
+                [defaults synchronize];
+            } forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        };
+        [items addObject:ring];
+    }
+
+    NSMutableDictionary *aa = [NSMutableDictionary dictionary];
+    aa[@"Title"] = NPTitleAntiAliasing();
+    aa[@"AccessoryType"] = @1;
+    aa[@"CellHandler"] = ^(UITableView *tableView, UITableViewCell *cell) {
+        cell.detailTextLabel.text = AntiAliasingName(ConfiguredKernel(kAntiAliasingPrefKey));
     };
-    [items addObject:ring];
+    aa[@"SelectionHandler"] = ^(UITableView *tableView, NSDictionary *item) {
+        NSMutableArray<NSString *> *levels = [NSMutableArray array];
+        for (NSInteger level = 0; level <= 2; level++) {
+            [levels addObject:AntiAliasingName(level)];
+        }
+        PushChoicePage(weakSelf, kAntiAliasingPrefKey, NPTitleAntiAliasing(), levels);
+    };
+    [items addObject:aa];
 
     ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setItems:), items);
 }
