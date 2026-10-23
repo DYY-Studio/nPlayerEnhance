@@ -18,6 +18,11 @@ No jailbreak. No inline hooks. Design for sideloading and non-JIT LiveContainer.
 
 With no stored value the tweak leaves `frameInterval` at nPlayer's original value. The available options are the integer divisors of `UIScreen.mainScreen.maximumFramesPerSecond` (for example 15/30/60 on a 60 Hz device).
 
+### Post Processing
+- With `LibRendererPPHDRBridge` loaded and Post Processing enabled, the page exposes scaling, anti-aliasing, per-direction anti-ringing and **Debanding** controls.
+- Debanding defaults to off. Enable it to smooth source color bands before scaling, using one iteration with threshold 3, radius 16 and no added grain. It works with the default scaling setting too.
+- These processing settings apply to the next video. Debanding requires the matching Debanding-capable Bridge build.
+
 ### Live Settings Sync
 - nPlayer's `-[MediaPlayerConfig setObject:forKey:]` writes values without KVO notifications, so the per-item config observer caches a snapshot and never refreshes while playing. The tweak wraps that setter and emits `willChange`/`didChange` for `ShowSubtitles`, `TextToSpeechEnabled`, `TextToSpeechSpeakingRate` and `TextToSpeechLanguage`, so toggling Show Subtitles or TTS during playback takes effect immediately.
 

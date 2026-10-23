@@ -162,6 +162,7 @@ static NSString *const kScaleKernelUpPrefKey = @"PPVideoScaleKernelUpscale";
 static NSString *const kAntiRingingDownPrefKey = @"PPVideoAntiRinging";
 static NSString *const kAntiRingingUpPrefKey = @"PPVideoAntiRingingUpscale";
 static NSString *const kAntiAliasingPrefKey = @"PPVideoAntiAliasing";
+static NSString *const kDebandingPrefKey = @"PPVideoDebanding";
 
 /* The app adds a private UISwitch helper; it is not in the SDK. */
 @interface UIControl (nPlayerEnhance)
@@ -290,6 +291,26 @@ static NSString *NPTitleAntiRingingUp(void) {
     });
     NSString *value = table[NPLanguageCode()];
     return value ?: table[@"en"];
+}
+
+static NSString *NPTitleDebanding(void) {
+    static NSDictionary<NSString *, NSString *> *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"en": @"Debanding",
+            @"zh-Hans": @"去色带",
+            @"zh-Hant": @"去色帶",
+            @"ja": @"バンディング軽減",
+            @"ko": @"밴딩 제거",
+            @"de": @"Banding reduzieren",
+            @"fr": @"Réduction des bandes",
+            @"es": @"Reducción de bandas",
+            @"ru": @"Устранение полос",
+            @"ar": @"إزالة التدرجات اللونية المتقطعة",
+        };
+    });
+    return table[NPLanguageCode()] ?: table[@"en"];
 }
 
 static NSString *NPTitleAntiAliasing(void) {
@@ -468,11 +489,10 @@ static void hook_ppRefresh(id self, SEL _cmd) {
 
     /* Same shape the app uses for its own switch row: build the UISwitch in
      * the cell handler, attach it as the accessory, and turn selection off.
-     * One builder, because the two directions differ only in which key they
-     * write. */
-    NSArray<NSString *> *ringTitles = @[NPTitleAntiRingingDown(), NPTitleAntiRingingUp()];
-    NSArray<NSString *> *ringKeyList = @[kAntiRingingDownPrefKey, kAntiRingingUpPrefKey];
-    for (NSUInteger side = 0; side < 2; side++) {
+     * Debanding shares the same preference-backed switch behavior. */
+    NSArray<NSString *> *ringTitles = @[NPTitleAntiRingingDown(), NPTitleAntiRingingUp(), NPTitleDebanding()];
+    NSArray<NSString *> *ringKeyList = @[kAntiRingingDownPrefKey, kAntiRingingUpPrefKey, kDebandingPrefKey];
+    for (NSUInteger side = 0; side < ringTitles.count; side++) {
         NSString *key = ringKeyList[side];
         NSMutableDictionary *ring = [NSMutableDictionary dictionary];
         ring[@"Title"] = ringTitles[side];
