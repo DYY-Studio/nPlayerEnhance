@@ -28,3 +28,11 @@
 - (instancetype)initWithItems:(NSArray *)items;
 - (instancetype)initWithSections:(NSArray *)sections;
 @end
+
+@interface FileBrowser : NSObject
++ (NSInteger)itemTypeFromExtension:(NSString *)extension;
+- (void)_enumerateForURL:(NSURL *)url
+              usingBlock:(void (^)(id browser, NSDictionary *item, BOOL *stop))usingBlock
+              completion:(id)completion
+                 failure:(id)failure;
+@end

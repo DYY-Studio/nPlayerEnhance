@@ -704,6 +704,137 @@ static void hook_mediaPlayerDecoderChanged(id self, SEL _cmd, BOOL hardware) {
     });
 }
 
+/* ---- FileBrowser: supplemental format recognition -----------------------
+ *
+ * Fixes typos in nPlayer's extension table (lac3/dtsdh/tif) and recognizes
+ * modern audio, video, image, and text extensions without altering native
+ * mappings such as .txt (subtitle type 9). */
+
+static NSInteger NPSupplementalItemTypeForExtension(NSString *ext, BOOL includePlaylist) {
+    if (![ext isKindOfClass:[NSString class]]) {
+        return 0;
+    }
+    NSString *lower = [ext lowercaseString];
+    if ([lower hasPrefix:@"."]) {
+        lower = [lower substringFromIndex:1];
+    }
+    if (lower.length == 0) {
+        return 0;
+    }
+
+    static NSDictionary<NSString *, NSNumber *> *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary<NSString *, NSNumber *> *map = [@{
+            /* Audio (5) */
+            @"ac3": @5, @"dtshd": @5, @"wv": @5, @"tak": @5, @"thd": @5,
+            @"truehd": @5, @"mlp": @5, @"caf": @5, @"amr": @5, @"awb": @5,
+            @"3ga": @5, @"m4r": @5, @"qoa": @5,
+
+            /* Video (3) */
+            @"ivf": @3, @"obu": @3, @"av1": @3, @"vvc": @3, @"h266": @3,
+            @"266": @3, @"h264": @3, @"264": @3, @"hevc": @3, @"h265": @3,
+            @"265": @3, @"m2v": @3, @"mp2v": @3, @"mp4v": @3, @"divx": @3,
+            @"evo": @3, @"nut": @3, @"y4m": @3, @"rmhd": @3,
+
+            /* Image (7) */
+            @"tiff": @7, @"apng": @7, @"icns": @7,
+
+            /* Text / Source (15) — deliberately excludes .txt (subtitle 9) */
+            @"c": @15, @"cpp": @15, @"cc": @15, @"h": @15, @"hpp": @15,
+            @"hh": @15, @"m": @15, @"mm": @15, @"java": @15, @"php": @15,
+            @"mak": @15, @"md": @15, @"json": @15, @"xml": @15, @"yaml": @15,
+            @"yml": @15, @"toml": @15, @"ini": @15, @"conf": @15, @"log": @15,
+            @"py": @15, @"js": @15, @"ts": @15, @"sh": @15, @"svg": @15,
+        } mutableCopy];
+
+        if (@available(iOS 14.0, *)) {
+            map[@"webp"] = @7;
+        }
+        if (@available(iOS 16.0, *)) {
+            map[@"avif"] = @7;
+        }
+        if (@available(iOS 17.0, *)) {
+            map[@"jxl"] = @7;
+        }
+        table = [map copy];
+    });
+
+    NSNumber *value = table[lower];
+    if (value) {
+        return [value integerValue];
+    }
+    /* asx is only mapped for itemTypeFromExtension: (11); directory
+     * enumeration promotes it to a virtual directory (0x30000) natively. */
+    if (includePlaylist && [lower isEqualToString:@"asx"]) {
+        return 11;
+    }
+    return 0;
+}
+
+static NSString *NPItemExtension(NSDictionary *item) {
+    id fileName = item[@"fileName"];
+    if ([fileName isKindOfClass:[NSString class]]) {
+        NSString *ext = [(NSString *)fileName pathExtension];
+        if (ext.length > 0) {
+            return ext;
+        }
+    }
+    id name = item[@"name"];
+    if ([name isKindOfClass:[NSString class]]) {
+        NSString *ext = [(NSString *)name pathExtension];
+        if (ext.length > 0) {
+            return ext;
+        }
+    }
+    id itemURL = item[@"URL"];
+    if ([itemURL isKindOfClass:[NSURL class]]) {
+        NSString *ext = [(NSURL *)itemURL pathExtension];
+        if (ext.length > 0) {
+            return ext;
+        }
+    }
+    return nil;
+}
+
+static NSInteger (*orig_itemTypeFromExtension)(id, SEL, NSString *);
+
+static NSInteger hook_itemTypeFromExtension(id self, SEL _cmd, NSString *ext) {
+    NSInteger type = orig_itemTypeFromExtension ? orig_itemTypeFromExtension(self, _cmd, ext) : 0;
+    if (type != 0) {
+        return type;
+    }
+    return NPSupplementalItemTypeForExtension(ext, YES);
+}
+
+typedef void (^NPFileBrowserEnumerateBlock)(id browser, NSDictionary *item, BOOL *stop);
+static void (*orig_enumerateForURL)(id, SEL, NSURL *, NPFileBrowserEnumerateBlock, id, id);
+
+static void hook_enumerateForURL(id self, SEL _cmd, NSURL *url,
+                                 NPFileBrowserEnumerateBlock usingBlock,
+                                 id completion, id failure) {
+    if (!orig_enumerateForURL) {
+        return;
+    }
+    if (!usingBlock) {
+        orig_enumerateForURL(self, _cmd, url, nil, completion, failure);
+        return;
+    }
+    NPFileBrowserEnumerateBlock wrapped = ^(id browser, NSDictionary *item, BOOL *stop) {
+        if ([item isKindOfClass:[NSMutableDictionary class]]) {
+            id typeValue = item[@"type"];
+            if ([typeValue isKindOfClass:[NSNumber class]] && [typeValue integerValue] == 1) {
+                NSInteger mapped = NPSupplementalItemTypeForExtension(NPItemExtension(item), NO);
+                if (mapped != 0) {
+                    ((NSMutableDictionary *)item)[@"type"] = @(mapped);
+                }
+            }
+        }
+        usingBlock(browser, item, stop);
+    };
+    orig_enumerateForURL(self, _cmd, url, wrapped, completion, failure);
+}
+
 static void InstallHooks(void) {
     MSHookMessageEx_t hook = ResolveMSHookMessageEx();
     if (!hook) {
@@ -742,6 +873,19 @@ static void InstallHooks(void) {
     Class playerView = objc_getClass("nPlayerView");
     if (playerView && class_getInstanceMethod(playerView, @selector(mediaPlayerDecoderChanged:))) {
         hook(playerView, @selector(mediaPlayerDecoderChanged:), (IMP)hook_mediaPlayerDecoderChanged, (IMP *)&orig_mediaPlayerDecoderChanged);
+    }
+
+    Class fileBrowser = objc_getClass("FileBrowser");
+    if (fileBrowser) {
+        Class fileBrowserMeta = object_getClass((id)fileBrowser);
+        if (fileBrowserMeta && class_getInstanceMethod(fileBrowserMeta, @selector(itemTypeFromExtension:))) {
+            hook(fileBrowserMeta, @selector(itemTypeFromExtension:),
+                 (IMP)hook_itemTypeFromExtension, (IMP *)&orig_itemTypeFromExtension);
+        }
+        if (class_getInstanceMethod(fileBrowser, @selector(_enumerateForURL:usingBlock:completion:failure:))) {
+            hook(fileBrowser, @selector(_enumerateForURL:usingBlock:completion:failure:),
+                 (IMP)hook_enumerateForURL, (IMP *)&orig_enumerateForURL);
+        }
     }
 }
 
