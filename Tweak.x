@@ -3,6 +3,11 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <stdint.h>
+#import <string.h>
+#import <unistd.h>
 
 #import "nPlayerPrivate.h"
 
@@ -704,6 +709,447 @@ static void hook_mediaPlayerDecoderChanged(id self, SEL _cmd, BOOL hardware) {
     });
 }
 
+/* ---- FileBrowser: supplemental format recognition -----------------------
+ *
+ * Fixes typos in nPlayer's extension table (lac3/dtsdh/tif) and recognizes
+ * modern audio, video, image, and text extensions without altering native
+ * mappings such as .txt (subtitle type 9). */
+
+static NSInteger NPSupplementalItemTypeForExtension(NSString *ext, BOOL includePlaylist) {
+    if (![ext isKindOfClass:[NSString class]]) {
+        return 0;
+    }
+    NSString *lower = [ext lowercaseString];
+    if ([lower hasPrefix:@"."]) {
+        lower = [lower substringFromIndex:1];
+    }
+    if (lower.length == 0) {
+        return 0;
+    }
+
+    static NSDictionary<NSString *, NSNumber *> *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary<NSString *, NSNumber *> *map = [@{
+            /* Audio (5) */
+            @"ac3": @5, @"dtshd": @5, @"wv": @5, @"tak": @5, @"thd": @5,
+            @"truehd": @5, @"mlp": @5, @"caf": @5, @"amr": @5, @"awb": @5,
+            @"3ga": @5, @"m4r": @5, @"qoa": @5,
+
+            /* Video (3) */
+            @"ivf": @3, @"obu": @3, @"av1": @3, @"vvc": @3, @"h266": @3,
+            @"266": @3, @"h264": @3, @"264": @3, @"hevc": @3, @"h265": @3,
+            @"265": @3, @"m2v": @3, @"mp2v": @3, @"mp4v": @3, @"divx": @3,
+            @"evo": @3, @"nut": @3, @"y4m": @3, @"rmhd": @3,
+
+            /* Image (7) */
+            @"tiff": @7, @"apng": @7, @"icns": @7,
+
+            /* Text / Source (15) — deliberately excludes .txt (subtitle 9) */
+            @"c": @15, @"cpp": @15, @"cc": @15, @"h": @15, @"hpp": @15,
+            @"hh": @15, @"m": @15, @"mm": @15, @"java": @15, @"php": @15,
+            @"mak": @15, @"md": @15, @"json": @15, @"xml": @15, @"yaml": @15,
+            @"yml": @15, @"toml": @15, @"ini": @15, @"conf": @15, @"log": @15,
+            @"py": @15, @"js": @15, @"ts": @15, @"sh": @15, @"svg": @15,
+        } mutableCopy];
+
+        if (@available(iOS 14.0, *)) {
+            map[@"webp"] = @7;
+        }
+        if (@available(iOS 16.0, *)) {
+            map[@"avif"] = @7;
+        }
+        if (@available(iOS 17.0, *)) {
+            map[@"jxl"] = @7;
+        }
+        table = [map copy];
+    });
+
+    NSNumber *value = table[lower];
+    if (value) {
+        return [value integerValue];
+    }
+    /* asx is only mapped for itemTypeFromExtension: (11); directory
+     * enumeration promotes it to a virtual directory (0x30000) natively. */
+    if (includePlaylist && [lower isEqualToString:@"asx"]) {
+        return 11;
+    }
+    return 0;
+}
+
+static NSString *NPItemExtension(NSDictionary *item) {
+    id fileName = item[@"fileName"];
+    if ([fileName isKindOfClass:[NSString class]]) {
+        NSString *ext = [(NSString *)fileName pathExtension];
+        if (ext.length > 0) {
+            return ext;
+        }
+    }
+    id name = item[@"name"];
+    if ([name isKindOfClass:[NSString class]]) {
+        NSString *ext = [(NSString *)name pathExtension];
+        if (ext.length > 0) {
+            return ext;
+        }
+    }
+    id itemURL = item[@"URL"];
+    if ([itemURL isKindOfClass:[NSURL class]]) {
+        NSString *ext = [(NSURL *)itemURL pathExtension];
+        if (ext.length > 0) {
+            return ext;
+        }
+    }
+    return nil;
+}
+
+static NSInteger (*orig_itemTypeFromExtension)(id, SEL, NSString *);
+
+static NSInteger hook_itemTypeFromExtension(id self, SEL _cmd, NSString *ext) {
+    NSInteger type = orig_itemTypeFromExtension ? orig_itemTypeFromExtension(self, _cmd, ext) : 0;
+    if (type != 0) {
+        return type;
+    }
+    return NPSupplementalItemTypeForExtension(ext, YES);
+}
+
+typedef void (^NPFileBrowserEnumerateBlock)(id browser, NSDictionary *item, BOOL *stop);
+static void (*orig_enumerateForURL)(id, SEL, NSURL *, NPFileBrowserEnumerateBlock, id, id);
+
+static void hook_enumerateForURL(id self, SEL _cmd, NSURL *url,
+                                 NPFileBrowserEnumerateBlock usingBlock,
+                                 id completion, id failure) {
+    if (!orig_enumerateForURL) {
+        return;
+    }
+    if (!usingBlock) {
+        orig_enumerateForURL(self, _cmd, url, nil, completion, failure);
+        return;
+    }
+    NPFileBrowserEnumerateBlock wrapped = ^(id browser, NSDictionary *item, BOOL *stop) {
+        if ([item isKindOfClass:[NSMutableDictionary class]]) {
+            id typeValue = item[@"type"];
+            if ([typeValue isKindOfClass:[NSNumber class]] && [typeValue integerValue] == 1) {
+                NSInteger mapped = NPSupplementalItemTypeForExtension(NPItemExtension(item), NO);
+                if (mapped != 0) {
+                    ((NSMutableDictionary *)item)[@"type"] = @(mapped);
+                }
+            }
+        }
+        usingBlock(browser, item, stop);
+    };
+    orig_enumerateForURL(self, _cmd, url, wrapped, completion, failure);
+}
+
+static void (*orig_openURL)(id, SEL, NSURL *);
+
+/* Native openURL: misses the branch after case 7 (image), falling straight
+ * into viewDocumentWithPlayerItem:. Handle image URLs directly and return. */
+static void hook_openURL(id self, SEL _cmd, NSURL *url) {
+    if (url && [url respondsToSelector:@selector(pathExtension)]) {
+        Class fileBrowserCls = objc_getClass("FileBrowser");
+        if ([fileBrowserCls itemTypeFromExtension:[url pathExtension]] == 7) {
+            Class itemCls = objc_getClass("MediaPlayerItem");
+            Class playlistCls = objc_getClass("MediaPlayerPlaylist");
+            MediaPlayerItem *item = [[itemCls alloc] initWithURL:url];
+            MediaPlayerPlaylist *playlist = [[playlistCls alloc] initWithItem:item];
+            [(FileBrowserBaseViewController *)self viewImageWithPlaylist:playlist];
+            return;
+        }
+    }
+    if (orig_openURL) {
+        orig_openURL(self, _cmd, url);
+    }
+}
+
+/* Sniffs only the first 32 bytes of a local file:// WebP for a VP8X chunk
+ * with the animation bit (0x02) set (RFC 9649). Never touches remote URLs. */
+static BOOL NPIsAnimatedWebPFileURL(NSURL *url) {
+    if (!url || ![url isFileURL]) {
+        return NO;
+    }
+    const char *fsPath = [url fileSystemRepresentation];
+    if (!fsPath || fsPath[0] == '\0') {
+        return NO;
+    }
+    int fd = open(fsPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return NO;
+    }
+    uint8_t buf[32];
+    ssize_t total = 0;
+    while (total < (ssize_t)sizeof(buf)) {
+        ssize_t n = pread(fd, buf + total, sizeof(buf) - (size_t)total, (off_t)total);
+        if (n > 0) {
+            total += n;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            close(fd);
+            return NO;
+        }
+    }
+    close(fd);
+    if (total < 30) {
+        return NO;
+    }
+    if (memcmp(buf, "RIFF", 4) != 0
+        || memcmp(buf + 8, "WEBP", 4) != 0
+        || memcmp(buf + 12, "VP8X", 4) != 0) {
+        return NO;
+    }
+    uint32_t vp8xSize = (uint32_t)buf[16]
+                      | ((uint32_t)buf[17] << 8)
+                      | ((uint32_t)buf[18] << 16)
+                      | ((uint32_t)buf[19] << 24);
+    if (vp8xSize < 10) {
+        return NO;
+    }
+    return (buf[20] & 0x02) != 0;
+}
+
+static void (*orig_loadView)(id, SEL);
+
+/* Native SingleImageViewController only routes .gif to ImageWebView. Route
+ * .apng and local animated .webp (iOS 14+) there as well so they animate. */
+static void hook_loadView(id self, SEL _cmd) {
+    NSURL *url = [[(SingleImageViewController *)self playerItem] URL];
+    if (!url) {
+        if (orig_loadView) {
+            orig_loadView(self, _cmd);
+        }
+        return;
+    }
+
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *scheme = [(components ? [components scheme] : [url scheme]) lowercaseString];
+    if ([scheme isEqualToString:@"photo-library"] || [scheme isEqualToString:@"assets-library"]) {
+        if (orig_loadView) {
+            orig_loadView(self, _cmd);
+        }
+        return;
+    }
+
+    NSString *compPath = [components path];
+    NSString *ext = [(compPath.length > 0 ? [compPath pathExtension] : [url pathExtension]) lowercaseString];
+    BOOL useWebView = [ext isEqualToString:@"apng"];
+    if (!useWebView) {
+        if (@available(iOS 14.0, *)) {
+            useWebView = [ext isEqualToString:@"webp"] && NPIsAnimatedWebPFileURL(url);
+        }
+    }
+    if (!useWebView) {
+        if (orig_loadView) {
+            orig_loadView(self, _cmd);
+        }
+        return;
+    }
+
+    Class webViewCls = objc_getClass("ImageWebView");
+    UIView *webView = [[webViewCls alloc] initWithURL:url];
+    [webView setAutoresizingMask:(UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight)];
+    [(SingleImageViewController *)self setView:webView];
+}
+
+/* ---- QuickTime: modern audio extensions and codec eligibility -----------
+ *
+ * Appends iOS-supported audio extensions to QuickTime's cached list and
+ * widens canUseQuickTimePlugin to admit hev1, Dolby Vision (dvh1/dvhe),
+ * hardware-decoded AV1 (av01), and iOS 18+ spatial audio (apac) while keeping
+ * container, track, and hardware capability checks strict. */
+
+#define NP_FOURCC_BE(a, b, c, d) \
+    (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
+     ((uint32_t)(uint8_t)(c) << 8)  |  (uint32_t)(uint8_t)(d))
+#define NP_FOURCC_LE(a, b, c, d) \
+    (((uint32_t)(uint8_t)(d) << 24) | ((uint32_t)(uint8_t)(c) << 16) | \
+     ((uint32_t)(uint8_t)(b) << 8)  |  (uint32_t)(uint8_t)(a))
+
+static inline BOOL NPSubtypeMatchesFourCC(uint32_t subtype, char a, char b, char c, char d) {
+    return subtype != 0
+        && (subtype == NP_FOURCC_BE(a, b, c, d) || subtype == NP_FOURCC_LE(a, b, c, d));
+}
+
+static unsigned long NPTrackULong(NSDictionary *track, NSString *key) {
+    id value = track[key];
+    return [value respondsToSelector:@selector(unsignedLongValue)] ? [value unsignedLongValue] : 0;
+}
+
+typedef Boolean (*VTIsHardwareDecodeSupported_t)(uint32_t codecType);
+
+static BOOL NPAV1HardwareDecodeSupported(void) {
+    static BOOL supported = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        VTIsHardwareDecodeSupported_t fn =
+            (VTIsHardwareDecodeSupported_t)dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported");
+        if (fn) {
+            supported = fn(NP_FOURCC_BE('a', 'v', '0', '1')) != 0;
+        }
+    });
+    return supported;
+}
+
+static NSArray<NSString *> *(*orig_availableQuickTimeAudioFileExtensions)(id, SEL);
+
+static NSArray<NSString *> *hook_availableQuickTimeAudioFileExtensions(id self, SEL _cmd) {
+    NSArray<NSString *> *orig = orig_availableQuickTimeAudioFileExtensions
+        ? orig_availableQuickTimeAudioFileExtensions(self, _cmd)
+        : nil;
+    if (![orig isKindOfClass:[NSArray class]]) {
+        return orig;
+    }
+    NSMutableArray<NSString *> *result = [orig mutableCopy];
+    for (NSString *ext in @[@"wav", @"caf", @"amr", @"ac3", @"ec3", @"eac3", @"m4r"]) {
+        if (![result containsObject:ext]) {
+            [result addObject:ext];
+        }
+    }
+    return [result copy];
+}
+
+static BOOL (*orig_canUseQuickTimePlugin)(id, SEL);
+
+static BOOL hook_canUseQuickTimePlugin(id self, SEL _cmd) {
+    if (orig_canUseQuickTimePlugin && orig_canUseQuickTimePlugin(self, _cmd)) {
+        return YES;
+    }
+
+    Class controllerCls = objc_getClass("MediaPlayerController");
+    Ivar unavailIvar = controllerCls ? class_getInstanceVariable(controllerCls, "_unavailableQuicktimePlugin") : NULL;
+    Ivar playerIvar = controllerCls ? class_getInstanceVariable(controllerCls, "_mediaPlayer") : NULL;
+    if (!unavailIvar || !playerIvar) {
+        return NO;
+    }
+    uint8_t unavailable = *((const uint8_t *)(__bridge const void *)self + ivar_getOffset(unavailIvar));
+    if (unavailable != 0) {
+        return NO;
+    }
+    id mediaPlayer = object_getIvar(self, playerIvar);
+    if (!mediaPlayer
+        || ![mediaPlayer respondsToSelector:@selector(fileFormat)]
+        || ![mediaPlayer respondsToSelector:@selector(videoTracks)]
+        || ![mediaPlayer respondsToSelector:@selector(currentVideoTrackIndex)]
+        || ![mediaPlayer respondsToSelector:@selector(audioTracks)]
+        || ![mediaPlayer respondsToSelector:@selector(currentAudioTrackIndex)]
+        || ![mediaPlayer respondsToSelector:@selector(mediaTypes)]) {
+        return NO;
+    }
+
+    id<MediaPlayer> player = (id<MediaPlayer>)mediaPlayer;
+    NSString *rawFormat = [player fileFormat];
+    if (![rawFormat isKindOfClass:[NSString class]] || rawFormat.length == 0) {
+        return NO;
+    }
+
+    static NSSet<NSString *> *commonFormats = nil;
+    static dispatch_once_t formatOnce;
+    dispatch_once(&formatOnce, ^{
+        commonFormats = [NSSet setWithArray:@[
+            @"mp4", @"mp3", @"hls", @"aiff", @"aac", @"flac",
+            @"wav", @"caf", @"amr", @"ac3", @"eac3",
+        ]];
+    });
+
+    Class qtCls = objc_getClass("QuickTimePlayerView");
+    Class qtExCls = objc_getClass("QuickTimePlayerViewEx");
+    BOOL isQTInstance = (qtCls && [mediaPlayer isKindOfClass:qtCls])
+                     || (qtExCls && [mediaPlayer isKindOfClass:qtExCls]);
+    BOOL formatAllowed = NO;
+    for (NSString *part in [rawFormat componentsSeparatedByString:@","]) {
+        NSString *token = [part lowercaseString];
+        if ([commonFormats containsObject:token]
+            || (isQTInstance && [token isEqualToString:@"3gp"])) {
+            formatAllowed = YES;
+            break;
+        }
+    }
+    if (!formatAllowed) {
+        return NO;
+    }
+
+    NSArray *videoTracks = [player videoTracks];
+    if ([videoTracks isKindOfClass:[NSArray class]] && videoTracks.count > 0) {
+        NSInteger vIdx = [player currentVideoTrackIndex];
+        if (vIdx >= 0) {
+            if ((NSUInteger)vIdx >= videoTracks.count
+                || ![videoTracks[(NSUInteger)vIdx] isKindOfClass:[NSDictionary class]]) {
+                return NO;
+            }
+            NSDictionary *vTrack = videoTracks[(NSUInteger)vIdx];
+            unsigned long vCodec = NPTrackULong(vTrack, @"CodecID");
+            uint32_t vSub = (uint32_t)NPTrackULong(vTrack, @"Subtype");
+            Class selfCls = [self class];
+
+            if (vCodec == 27 || NPSubtypeMatchesFourCC(vSub, 'a', 'v', 'c', '1')) {
+                id profileObj = vTrack[@"Profile"];
+                if ([profileObj respondsToSelector:@selector(integerValue)]
+                    && [profileObj integerValue] == 110) {
+                    if (![selfCls respondsToSelector:@selector(isH264Hi10PHardwareDecodingSupported)]
+                        || ![selfCls isH264Hi10PHardwareDecodingSupported]) {
+                        return NO;
+                    }
+                }
+            } else if (vCodec == 12 || vCodec == 4
+                       || NPSubtypeMatchesFourCC(vSub, 'm', 'p', '4', 'v')
+                       || NPSubtypeMatchesFourCC(vSub, 'h', '2', '6', '3')) {
+                /* Allowed MPEG-4 / H.263 video track. */
+            } else if (vCodec == 173
+                       || NPSubtypeMatchesFourCC(vSub, 'h', 'v', 'c', '1')
+                       || NPSubtypeMatchesFourCC(vSub, 'h', 'e', 'v', '1')
+                       || NPSubtypeMatchesFourCC(vSub, 'd', 'v', 'h', '1')
+                       || NPSubtypeMatchesFourCC(vSub, 'd', 'v', 'h', 'e')) {
+                if (![selfCls respondsToSelector:@selector(isHEVCHardwareDecodingSupported)]
+                    || ![selfCls isHEVCHardwareDecodingSupported]) {
+                    return NO;
+                }
+            } else if (vCodec == 32797 || vCodec == 226
+                       || NPSubtypeMatchesFourCC(vSub, 'a', 'v', '0', '1')) {
+                if (!NPAV1HardwareDecodeSupported()) {
+                    return NO;
+                }
+            } else {
+                return NO;
+            }
+        }
+    }
+
+    NSArray *audioTracks = [player audioTracks];
+    if ([audioTracks isKindOfClass:[NSArray class]] && audioTracks.count > 0) {
+        NSInteger aIdx = [player currentAudioTrackIndex];
+        if (aIdx >= 0) {
+            if ((NSUInteger)aIdx >= audioTracks.count
+                || ![audioTracks[(NSUInteger)aIdx] isKindOfClass:[NSDictionary class]]) {
+                return NO;
+            }
+            if (([player mediaTypes] & 1) != 0) {
+                NSDictionary *aTrack = audioTracks[(NSUInteger)aIdx];
+                unsigned long aCodec = NPTrackULong(aTrack, @"CodecID");
+                uint32_t aSub = (uint32_t)NPTrackULong(aTrack, @"Subtype");
+                BOOL audioAllowed =
+                    aCodec == 86018 || NPSubtypeMatchesFourCC(aSub, 'a', 'a', 'c', ' ')
+                    || aCodec == 86032 || NPSubtypeMatchesFourCC(aSub, 'a', 'l', 'a', 'c')
+                    || aCodec == 86066 || NPSubtypeMatchesFourCC(aSub, 'Q', 'D', 'M', 'C')
+                    || aCodec == 86035 || NPSubtypeMatchesFourCC(aSub, 'Q', 'D', 'M', '2')
+                    || aCodec == 69632 || NPSubtypeMatchesFourCC(aSub, 'i', 'm', 'a', '4')
+                    || aCodec == 73728 || NPSubtypeMatchesFourCC(aSub, 's', 'a', 'm', 'r')
+                    || aCodec == 73729 || NPSubtypeMatchesFourCC(aSub, 's', 'a', 'w', 'b')
+                    || aCodec == 86019 || NPSubtypeMatchesFourCC(aSub, 'a', 'c', '-', '3')
+                    || aCodec == 86056 || NPSubtypeMatchesFourCC(aSub, 'e', 'c', '-', '3');
+                if (!audioAllowed) {
+                    if (@available(iOS 18.0, *)) {
+                        audioAllowed = NPSubtypeMatchesFourCC(aSub, 'a', 'p', 'a', 'c');
+                    }
+                }
+                if (!audioAllowed) {
+                    return NO;
+                }
+            }
+        }
+    }
+
+    return YES;
+}
+
 static void InstallHooks(void) {
     MSHookMessageEx_t hook = ResolveMSHookMessageEx();
     if (!hook) {
@@ -727,8 +1173,16 @@ static void InstallHooks(void) {
     }
 
     Class playerConfig = objc_getClass("MediaPlayerConfig");
-    if (playerConfig && class_getInstanceMethod(playerConfig, @selector(setObject:forKey:))) {
-        hook(playerConfig, @selector(setObject:forKey:), (IMP)hook_setObjectForKey, (IMP *)&orig_setObjectForKey);
+    if (playerConfig) {
+        if (class_getInstanceMethod(playerConfig, @selector(setObject:forKey:))) {
+            hook(playerConfig, @selector(setObject:forKey:), (IMP)hook_setObjectForKey, (IMP *)&orig_setObjectForKey);
+        }
+        Class playerConfigMeta = object_getClass((id)playerConfig);
+        if (playerConfigMeta && class_getInstanceMethod(playerConfigMeta, @selector(availableQuickTimeAudioFileExtensions))) {
+            hook(playerConfigMeta, @selector(availableQuickTimeAudioFileExtensions),
+                 (IMP)hook_availableQuickTimeAudioFileExtensions,
+                 (IMP *)&orig_availableQuickTimeAudioFileExtensions);
+        }
     }
 
     Class playerController = objc_getClass("MediaPlayerController");
@@ -738,10 +1192,54 @@ static void InstallHooks(void) {
     if (playerController && class_getInstanceMethod(playerController, @selector(onRenderSubtitle))) {
         hook(playerController, @selector(onRenderSubtitle), (IMP)hook_onRenderSubtitle, (IMP *)&orig_onRenderSubtitle);
     }
+    if (playerController
+        && class_getInstanceMethod(playerController, @selector(canUseQuickTimePlugin))
+        && class_getInstanceVariable(playerController, "_unavailableQuicktimePlugin")
+        && class_getInstanceVariable(playerController, "_mediaPlayer")) {
+        hook(playerController, @selector(canUseQuickTimePlugin),
+             (IMP)hook_canUseQuickTimePlugin, (IMP *)&orig_canUseQuickTimePlugin);
+    }
 
     Class playerView = objc_getClass("nPlayerView");
     if (playerView && class_getInstanceMethod(playerView, @selector(mediaPlayerDecoderChanged:))) {
         hook(playerView, @selector(mediaPlayerDecoderChanged:), (IMP)hook_mediaPlayerDecoderChanged, (IMP *)&orig_mediaPlayerDecoderChanged);
+    }
+
+    Class fileBrowser = objc_getClass("FileBrowser");
+    Class fileBrowserMeta = fileBrowser ? object_getClass((id)fileBrowser) : Nil;
+    BOOL hasItemTypeFromExt = fileBrowserMeta
+        && class_getInstanceMethod(fileBrowserMeta, @selector(itemTypeFromExtension:));
+    if (fileBrowser) {
+        if (hasItemTypeFromExt) {
+            hook(fileBrowserMeta, @selector(itemTypeFromExtension:),
+                 (IMP)hook_itemTypeFromExtension, (IMP *)&orig_itemTypeFromExtension);
+        }
+        if (class_getInstanceMethod(fileBrowser, @selector(_enumerateForURL:usingBlock:completion:failure:))) {
+            hook(fileBrowser, @selector(_enumerateForURL:usingBlock:completion:failure:),
+                 (IMP)hook_enumerateForURL, (IMP *)&orig_enumerateForURL);
+        }
+    }
+
+    Class fileBrowserVC = objc_getClass("FileBrowserBaseViewController");
+    Class itemCls = objc_getClass("MediaPlayerItem");
+    Class playlistCls = objc_getClass("MediaPlayerPlaylist");
+    if (hasItemTypeFromExt
+        && fileBrowserVC
+        && class_getInstanceMethod(fileBrowserVC, @selector(openURL:))
+        && class_getInstanceMethod(fileBrowserVC, @selector(viewImageWithPlaylist:))
+        && itemCls && class_getInstanceMethod(itemCls, @selector(initWithURL:))
+        && playlistCls && class_getInstanceMethod(playlistCls, @selector(initWithItem:))) {
+        hook(fileBrowserVC, @selector(openURL:), (IMP)hook_openURL, (IMP *)&orig_openURL);
+    }
+
+    Class singleImageVC = objc_getClass("SingleImageViewController");
+    Class imageWebViewCls = objc_getClass("ImageWebView");
+    if (singleImageVC
+        && class_getInstanceMethod(singleImageVC, @selector(loadView))
+        && class_getInstanceMethod(singleImageVC, @selector(playerItem))
+        && itemCls && class_getInstanceMethod(itemCls, @selector(URL))
+        && imageWebViewCls && class_getInstanceMethod(imageWebViewCls, @selector(initWithURL:))) {
+        hook(singleImageVC, @selector(loadView), (IMP)hook_loadView, (IMP *)&orig_loadView);
     }
 }
 
