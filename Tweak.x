@@ -950,6 +950,206 @@ static void hook_loadView(id self, SEL _cmd) {
     [(SingleImageViewController *)self setView:webView];
 }
 
+/* ---- QuickTime: modern audio extensions and codec eligibility -----------
+ *
+ * Appends iOS-supported audio extensions to QuickTime's cached list and
+ * widens canUseQuickTimePlugin to admit hev1, Dolby Vision (dvh1/dvhe),
+ * hardware-decoded AV1 (av01), and iOS 18+ spatial audio (apac) while keeping
+ * container, track, and hardware capability checks strict. */
+
+#define NP_FOURCC_BE(a, b, c, d) \
+    (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
+     ((uint32_t)(uint8_t)(c) << 8)  |  (uint32_t)(uint8_t)(d))
+#define NP_FOURCC_LE(a, b, c, d) \
+    (((uint32_t)(uint8_t)(d) << 24) | ((uint32_t)(uint8_t)(c) << 16) | \
+     ((uint32_t)(uint8_t)(b) << 8)  |  (uint32_t)(uint8_t)(a))
+
+static inline BOOL NPSubtypeMatchesFourCC(uint32_t subtype, char a, char b, char c, char d) {
+    return subtype != 0
+        && (subtype == NP_FOURCC_BE(a, b, c, d) || subtype == NP_FOURCC_LE(a, b, c, d));
+}
+
+static unsigned long NPTrackULong(NSDictionary *track, NSString *key) {
+    id value = track[key];
+    return [value respondsToSelector:@selector(unsignedLongValue)] ? [value unsignedLongValue] : 0;
+}
+
+typedef Boolean (*VTIsHardwareDecodeSupported_t)(uint32_t codecType);
+
+static BOOL NPAV1HardwareDecodeSupported(void) {
+    static BOOL supported = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        VTIsHardwareDecodeSupported_t fn =
+            (VTIsHardwareDecodeSupported_t)dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported");
+        if (fn) {
+            supported = fn(NP_FOURCC_BE('a', 'v', '0', '1')) != 0;
+        }
+    });
+    return supported;
+}
+
+static NSArray<NSString *> *(*orig_availableQuickTimeAudioFileExtensions)(id, SEL);
+
+static NSArray<NSString *> *hook_availableQuickTimeAudioFileExtensions(id self, SEL _cmd) {
+    NSArray<NSString *> *orig = orig_availableQuickTimeAudioFileExtensions
+        ? orig_availableQuickTimeAudioFileExtensions(self, _cmd)
+        : nil;
+    if (![orig isKindOfClass:[NSArray class]]) {
+        return orig;
+    }
+    NSMutableArray<NSString *> *result = [orig mutableCopy];
+    for (NSString *ext in @[@"wav", @"caf", @"amr", @"ac3", @"ec3", @"eac3", @"m4r"]) {
+        if (![result containsObject:ext]) {
+            [result addObject:ext];
+        }
+    }
+    return [result copy];
+}
+
+static BOOL (*orig_canUseQuickTimePlugin)(id, SEL);
+
+static BOOL hook_canUseQuickTimePlugin(id self, SEL _cmd) {
+    if (orig_canUseQuickTimePlugin && orig_canUseQuickTimePlugin(self, _cmd)) {
+        return YES;
+    }
+
+    Class controllerCls = objc_getClass("MediaPlayerController");
+    Ivar unavailIvar = controllerCls ? class_getInstanceVariable(controllerCls, "_unavailableQuicktimePlugin") : NULL;
+    Ivar playerIvar = controllerCls ? class_getInstanceVariable(controllerCls, "_mediaPlayer") : NULL;
+    if (!unavailIvar || !playerIvar) {
+        return NO;
+    }
+    uint8_t unavailable = *((const uint8_t *)(__bridge const void *)self + ivar_getOffset(unavailIvar));
+    if (unavailable != 0) {
+        return NO;
+    }
+    id mediaPlayer = object_getIvar(self, playerIvar);
+    if (!mediaPlayer
+        || ![mediaPlayer respondsToSelector:@selector(fileFormat)]
+        || ![mediaPlayer respondsToSelector:@selector(videoTracks)]
+        || ![mediaPlayer respondsToSelector:@selector(currentVideoTrackIndex)]
+        || ![mediaPlayer respondsToSelector:@selector(audioTracks)]
+        || ![mediaPlayer respondsToSelector:@selector(currentAudioTrackIndex)]
+        || ![mediaPlayer respondsToSelector:@selector(mediaTypes)]) {
+        return NO;
+    }
+
+    id<MediaPlayer> player = (id<MediaPlayer>)mediaPlayer;
+    NSString *rawFormat = [player fileFormat];
+    if (![rawFormat isKindOfClass:[NSString class]] || rawFormat.length == 0) {
+        return NO;
+    }
+
+    static NSSet<NSString *> *commonFormats = nil;
+    static dispatch_once_t formatOnce;
+    dispatch_once(&formatOnce, ^{
+        commonFormats = [NSSet setWithArray:@[
+            @"mp4", @"mp3", @"hls", @"aiff", @"aac", @"flac",
+            @"wav", @"caf", @"amr", @"ac3", @"eac3",
+        ]];
+    });
+
+    Class qtCls = objc_getClass("QuickTimePlayerView");
+    Class qtExCls = objc_getClass("QuickTimePlayerViewEx");
+    BOOL isQTInstance = (qtCls && [mediaPlayer isKindOfClass:qtCls])
+                     || (qtExCls && [mediaPlayer isKindOfClass:qtExCls]);
+    BOOL formatAllowed = NO;
+    for (NSString *part in [rawFormat componentsSeparatedByString:@","]) {
+        NSString *token = [part lowercaseString];
+        if ([commonFormats containsObject:token]
+            || (isQTInstance && [token isEqualToString:@"3gp"])) {
+            formatAllowed = YES;
+            break;
+        }
+    }
+    if (!formatAllowed) {
+        return NO;
+    }
+
+    NSArray *videoTracks = [player videoTracks];
+    if ([videoTracks isKindOfClass:[NSArray class]] && videoTracks.count > 0) {
+        NSInteger vIdx = [player currentVideoTrackIndex];
+        if (vIdx >= 0) {
+            if ((NSUInteger)vIdx >= videoTracks.count
+                || ![videoTracks[(NSUInteger)vIdx] isKindOfClass:[NSDictionary class]]) {
+                return NO;
+            }
+            NSDictionary *vTrack = videoTracks[(NSUInteger)vIdx];
+            unsigned long vCodec = NPTrackULong(vTrack, @"CodecID");
+            uint32_t vSub = (uint32_t)NPTrackULong(vTrack, @"Subtype");
+            Class selfCls = [self class];
+
+            if (vCodec == 27 || NPSubtypeMatchesFourCC(vSub, 'a', 'v', 'c', '1')) {
+                id profileObj = vTrack[@"Profile"];
+                if ([profileObj respondsToSelector:@selector(integerValue)]
+                    && [profileObj integerValue] == 110) {
+                    if (![selfCls respondsToSelector:@selector(isH264Hi10PHardwareDecodingSupported)]
+                        || ![selfCls isH264Hi10PHardwareDecodingSupported]) {
+                        return NO;
+                    }
+                }
+            } else if (vCodec == 12 || vCodec == 4
+                       || NPSubtypeMatchesFourCC(vSub, 'm', 'p', '4', 'v')
+                       || NPSubtypeMatchesFourCC(vSub, 'h', '2', '6', '3')) {
+                /* Allowed MPEG-4 / H.263 video track. */
+            } else if (vCodec == 173
+                       || NPSubtypeMatchesFourCC(vSub, 'h', 'v', 'c', '1')
+                       || NPSubtypeMatchesFourCC(vSub, 'h', 'e', 'v', '1')
+                       || NPSubtypeMatchesFourCC(vSub, 'd', 'v', 'h', '1')
+                       || NPSubtypeMatchesFourCC(vSub, 'd', 'v', 'h', 'e')) {
+                if (![selfCls respondsToSelector:@selector(isHEVCHardwareDecodingSupported)]
+                    || ![selfCls isHEVCHardwareDecodingSupported]) {
+                    return NO;
+                }
+            } else if (vCodec == 32797 || vCodec == 226
+                       || NPSubtypeMatchesFourCC(vSub, 'a', 'v', '0', '1')) {
+                if (!NPAV1HardwareDecodeSupported()) {
+                    return NO;
+                }
+            } else {
+                return NO;
+            }
+        }
+    }
+
+    NSArray *audioTracks = [player audioTracks];
+    if ([audioTracks isKindOfClass:[NSArray class]] && audioTracks.count > 0) {
+        NSInteger aIdx = [player currentAudioTrackIndex];
+        if (aIdx >= 0) {
+            if ((NSUInteger)aIdx >= audioTracks.count
+                || ![audioTracks[(NSUInteger)aIdx] isKindOfClass:[NSDictionary class]]) {
+                return NO;
+            }
+            if (([player mediaTypes] & 1) != 0) {
+                NSDictionary *aTrack = audioTracks[(NSUInteger)aIdx];
+                unsigned long aCodec = NPTrackULong(aTrack, @"CodecID");
+                uint32_t aSub = (uint32_t)NPTrackULong(aTrack, @"Subtype");
+                BOOL audioAllowed =
+                    aCodec == 86018 || NPSubtypeMatchesFourCC(aSub, 'a', 'a', 'c', ' ')
+                    || aCodec == 86032 || NPSubtypeMatchesFourCC(aSub, 'a', 'l', 'a', 'c')
+                    || aCodec == 86066 || NPSubtypeMatchesFourCC(aSub, 'Q', 'D', 'M', 'C')
+                    || aCodec == 86035 || NPSubtypeMatchesFourCC(aSub, 'Q', 'D', 'M', '2')
+                    || aCodec == 69632 || NPSubtypeMatchesFourCC(aSub, 'i', 'm', 'a', '4')
+                    || aCodec == 73728 || NPSubtypeMatchesFourCC(aSub, 's', 'a', 'm', 'r')
+                    || aCodec == 73729 || NPSubtypeMatchesFourCC(aSub, 's', 'a', 'w', 'b')
+                    || aCodec == 86019 || NPSubtypeMatchesFourCC(aSub, 'a', 'c', '-', '3')
+                    || aCodec == 86056 || NPSubtypeMatchesFourCC(aSub, 'e', 'c', '-', '3');
+                if (!audioAllowed) {
+                    if (@available(iOS 18.0, *)) {
+                        audioAllowed = NPSubtypeMatchesFourCC(aSub, 'a', 'p', 'a', 'c');
+                    }
+                }
+                if (!audioAllowed) {
+                    return NO;
+                }
+            }
+        }
+    }
+
+    return YES;
+}
+
 static void InstallHooks(void) {
     MSHookMessageEx_t hook = ResolveMSHookMessageEx();
     if (!hook) {
@@ -973,8 +1173,16 @@ static void InstallHooks(void) {
     }
 
     Class playerConfig = objc_getClass("MediaPlayerConfig");
-    if (playerConfig && class_getInstanceMethod(playerConfig, @selector(setObject:forKey:))) {
-        hook(playerConfig, @selector(setObject:forKey:), (IMP)hook_setObjectForKey, (IMP *)&orig_setObjectForKey);
+    if (playerConfig) {
+        if (class_getInstanceMethod(playerConfig, @selector(setObject:forKey:))) {
+            hook(playerConfig, @selector(setObject:forKey:), (IMP)hook_setObjectForKey, (IMP *)&orig_setObjectForKey);
+        }
+        Class playerConfigMeta = object_getClass((id)playerConfig);
+        if (playerConfigMeta && class_getInstanceMethod(playerConfigMeta, @selector(availableQuickTimeAudioFileExtensions))) {
+            hook(playerConfigMeta, @selector(availableQuickTimeAudioFileExtensions),
+                 (IMP)hook_availableQuickTimeAudioFileExtensions,
+                 (IMP *)&orig_availableQuickTimeAudioFileExtensions);
+        }
     }
 
     Class playerController = objc_getClass("MediaPlayerController");
@@ -983,6 +1191,13 @@ static void InstallHooks(void) {
     }
     if (playerController && class_getInstanceMethod(playerController, @selector(onRenderSubtitle))) {
         hook(playerController, @selector(onRenderSubtitle), (IMP)hook_onRenderSubtitle, (IMP *)&orig_onRenderSubtitle);
+    }
+    if (playerController
+        && class_getInstanceMethod(playerController, @selector(canUseQuickTimePlugin))
+        && class_getInstanceVariable(playerController, "_unavailableQuicktimePlugin")
+        && class_getInstanceVariable(playerController, "_mediaPlayer")) {
+        hook(playerController, @selector(canUseQuickTimePlugin),
+             (IMP)hook_canUseQuickTimePlugin, (IMP *)&orig_canUseQuickTimePlugin);
     }
 
     Class playerView = objc_getClass("nPlayerView");

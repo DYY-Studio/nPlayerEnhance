@@ -8,10 +8,23 @@
 #import <UIKit/UIKit.h>
 
 @interface MediaPlayerConfig : NSObject
++ (NSArray<NSString *> *)availableQuickTimeAudioFileExtensions;
 - (void)setObject:(id)object forKey:(id)key;
 @end
 
+@protocol MediaPlayer <NSObject>
+- (NSString *)fileFormat;
+- (NSArray *)videoTracks;
+- (NSInteger)currentVideoTrackIndex;
+- (NSArray *)audioTracks;
+- (NSInteger)currentAudioTrackIndex;
+- (NSUInteger)mediaTypes;
+@end
+
 @interface MediaPlayerController : NSObject
++ (BOOL)isHEVCHardwareDecodingSupported;
++ (BOOL)isH264Hi10PHardwareDecodingSupported;
+- (BOOL)canUseQuickTimePlugin;
 - (BOOL)showSubtitles;
 - (void)setShowSubtitles:(BOOL)showSubtitles;
 - (void)updateSubtitles;
