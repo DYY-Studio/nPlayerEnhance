@@ -36,3 +36,16 @@
               completion:(id)completion
                  failure:(id)failure;
 @end
+
+@interface MediaPlayerItem : NSObject
+- (instancetype)initWithURL:(NSURL *)url;
+@end
+
+@interface MediaPlayerPlaylist : NSObject
+- (instancetype)initWithItem:(MediaPlayerItem *)item;
+@end
+
+@interface FileBrowserBaseViewController : UIViewController
+- (void)openURL:(NSURL *)url;
+- (void)viewImageWithPlaylist:(MediaPlayerPlaylist *)playlist;
+@end

@@ -835,6 +835,27 @@ static void hook_enumerateForURL(id self, SEL _cmd, NSURL *url,
     orig_enumerateForURL(self, _cmd, url, wrapped, completion, failure);
 }
 
+static void (*orig_openURL)(id, SEL, NSURL *);
+
+/* Native openURL: misses the branch after case 7 (image), falling straight
+ * into viewDocumentWithPlayerItem:. Handle image URLs directly and return. */
+static void hook_openURL(id self, SEL _cmd, NSURL *url) {
+    if (url && [url respondsToSelector:@selector(pathExtension)]) {
+        Class fileBrowserCls = objc_getClass("FileBrowser");
+        if ([fileBrowserCls itemTypeFromExtension:[url pathExtension]] == 7) {
+            Class itemCls = objc_getClass("MediaPlayerItem");
+            Class playlistCls = objc_getClass("MediaPlayerPlaylist");
+            MediaPlayerItem *item = [[itemCls alloc] initWithURL:url];
+            MediaPlayerPlaylist *playlist = [[playlistCls alloc] initWithItem:item];
+            [(FileBrowserBaseViewController *)self viewImageWithPlaylist:playlist];
+            return;
+        }
+    }
+    if (orig_openURL) {
+        orig_openURL(self, _cmd, url);
+    }
+}
+
 static void InstallHooks(void) {
     MSHookMessageEx_t hook = ResolveMSHookMessageEx();
     if (!hook) {
@@ -876,9 +897,11 @@ static void InstallHooks(void) {
     }
 
     Class fileBrowser = objc_getClass("FileBrowser");
+    Class fileBrowserMeta = fileBrowser ? object_getClass((id)fileBrowser) : Nil;
+    BOOL hasItemTypeFromExt = fileBrowserMeta
+        && class_getInstanceMethod(fileBrowserMeta, @selector(itemTypeFromExtension:));
     if (fileBrowser) {
-        Class fileBrowserMeta = object_getClass((id)fileBrowser);
-        if (fileBrowserMeta && class_getInstanceMethod(fileBrowserMeta, @selector(itemTypeFromExtension:))) {
+        if (hasItemTypeFromExt) {
             hook(fileBrowserMeta, @selector(itemTypeFromExtension:),
                  (IMP)hook_itemTypeFromExtension, (IMP *)&orig_itemTypeFromExtension);
         }
@@ -886,6 +909,18 @@ static void InstallHooks(void) {
             hook(fileBrowser, @selector(_enumerateForURL:usingBlock:completion:failure:),
                  (IMP)hook_enumerateForURL, (IMP *)&orig_enumerateForURL);
         }
+    }
+
+    Class fileBrowserVC = objc_getClass("FileBrowserBaseViewController");
+    Class itemCls = objc_getClass("MediaPlayerItem");
+    Class playlistCls = objc_getClass("MediaPlayerPlaylist");
+    if (hasItemTypeFromExt
+        && fileBrowserVC
+        && class_getInstanceMethod(fileBrowserVC, @selector(openURL:))
+        && class_getInstanceMethod(fileBrowserVC, @selector(viewImageWithPlaylist:))
+        && itemCls && class_getInstanceMethod(itemCls, @selector(initWithURL:))
+        && playlistCls && class_getInstanceMethod(playlistCls, @selector(initWithItem:))) {
+        hook(fileBrowserVC, @selector(openURL:), (IMP)hook_openURL, (IMP *)&orig_openURL);
     }
 }
 
