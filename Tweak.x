@@ -3,6 +3,11 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <stdint.h>
+#import <string.h>
+#import <unistd.h>
 
 #import "nPlayerPrivate.h"
 
@@ -856,6 +861,95 @@ static void hook_openURL(id self, SEL _cmd, NSURL *url) {
     }
 }
 
+/* Sniffs only the first 32 bytes of a local file:// WebP for a VP8X chunk
+ * with the animation bit (0x02) set (RFC 9649). Never touches remote URLs. */
+static BOOL NPIsAnimatedWebPFileURL(NSURL *url) {
+    if (!url || ![url isFileURL]) {
+        return NO;
+    }
+    const char *fsPath = [url fileSystemRepresentation];
+    if (!fsPath || fsPath[0] == '\0') {
+        return NO;
+    }
+    int fd = open(fsPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return NO;
+    }
+    uint8_t buf[32];
+    ssize_t total = 0;
+    while (total < (ssize_t)sizeof(buf)) {
+        ssize_t n = pread(fd, buf + total, sizeof(buf) - (size_t)total, (off_t)total);
+        if (n > 0) {
+            total += n;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            close(fd);
+            return NO;
+        }
+    }
+    close(fd);
+    if (total < 30) {
+        return NO;
+    }
+    if (memcmp(buf, "RIFF", 4) != 0
+        || memcmp(buf + 8, "WEBP", 4) != 0
+        || memcmp(buf + 12, "VP8X", 4) != 0) {
+        return NO;
+    }
+    uint32_t vp8xSize = (uint32_t)buf[16]
+                      | ((uint32_t)buf[17] << 8)
+                      | ((uint32_t)buf[18] << 16)
+                      | ((uint32_t)buf[19] << 24);
+    if (vp8xSize < 10) {
+        return NO;
+    }
+    return (buf[20] & 0x02) != 0;
+}
+
+static void (*orig_loadView)(id, SEL);
+
+/* Native SingleImageViewController only routes .gif to ImageWebView. Route
+ * .apng and local animated .webp (iOS 14+) there as well so they animate. */
+static void hook_loadView(id self, SEL _cmd) {
+    NSURL *url = [[(SingleImageViewController *)self playerItem] URL];
+    if (!url) {
+        if (orig_loadView) {
+            orig_loadView(self, _cmd);
+        }
+        return;
+    }
+
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *scheme = [(components ? [components scheme] : [url scheme]) lowercaseString];
+    if ([scheme isEqualToString:@"photo-library"] || [scheme isEqualToString:@"assets-library"]) {
+        if (orig_loadView) {
+            orig_loadView(self, _cmd);
+        }
+        return;
+    }
+
+    NSString *compPath = [components path];
+    NSString *ext = [(compPath.length > 0 ? [compPath pathExtension] : [url pathExtension]) lowercaseString];
+    BOOL useWebView = [ext isEqualToString:@"apng"];
+    if (!useWebView) {
+        if (@available(iOS 14.0, *)) {
+            useWebView = [ext isEqualToString:@"webp"] && NPIsAnimatedWebPFileURL(url);
+        }
+    }
+    if (!useWebView) {
+        if (orig_loadView) {
+            orig_loadView(self, _cmd);
+        }
+        return;
+    }
+
+    Class webViewCls = objc_getClass("ImageWebView");
+    UIView *webView = [[webViewCls alloc] initWithURL:url];
+    [webView setAutoresizingMask:(UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight)];
+    [(SingleImageViewController *)self setView:webView];
+}
+
 static void InstallHooks(void) {
     MSHookMessageEx_t hook = ResolveMSHookMessageEx();
     if (!hook) {
@@ -921,6 +1015,16 @@ static void InstallHooks(void) {
         && itemCls && class_getInstanceMethod(itemCls, @selector(initWithURL:))
         && playlistCls && class_getInstanceMethod(playlistCls, @selector(initWithItem:))) {
         hook(fileBrowserVC, @selector(openURL:), (IMP)hook_openURL, (IMP *)&orig_openURL);
+    }
+
+    Class singleImageVC = objc_getClass("SingleImageViewController");
+    Class imageWebViewCls = objc_getClass("ImageWebView");
+    if (singleImageVC
+        && class_getInstanceMethod(singleImageVC, @selector(loadView))
+        && class_getInstanceMethod(singleImageVC, @selector(playerItem))
+        && itemCls && class_getInstanceMethod(itemCls, @selector(URL))
+        && imageWebViewCls && class_getInstanceMethod(imageWebViewCls, @selector(initWithURL:))) {
+        hook(singleImageVC, @selector(loadView), (IMP)hook_loadView, (IMP *)&orig_loadView);
     }
 }
 

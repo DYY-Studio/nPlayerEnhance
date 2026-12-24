@@ -39,10 +39,19 @@
 
 @interface MediaPlayerItem : NSObject
 - (instancetype)initWithURL:(NSURL *)url;
+- (NSURL *)URL;
 @end
 
 @interface MediaPlayerPlaylist : NSObject
 - (instancetype)initWithItem:(MediaPlayerItem *)item;
+@end
+
+@interface ImageWebView : UIView
+- (instancetype)initWithURL:(NSURL *)url;
+@end
+
+@interface SingleImageViewController : UIViewController
+- (MediaPlayerItem *)playerItem;
 @end
 
 @interface FileBrowserBaseViewController : UIViewController
