@@ -159,8 +159,8 @@ static void hook_setFrameInterval(id self, SEL _cmd, NSInteger interval) {
 
 /* ---- Post Processing: scaling kernel ------------------------------------
  *
- * The bridge reads these preferences when it generates a shader, so a change
- * applies to the next video rather than the one playing. */
+ * The bridge observes preference changes to hot-reload its Metal pipeline and
+ * TriggerPostProcessingRedraw schedules an immediate redraw even while paused. */
 
 static NSString *const kScaleKernelPrefKey = @"PPVideoScaleKernel";
 static NSString *const kScaleKernelUpPrefKey = @"PPVideoScaleKernelUpscale";
@@ -365,6 +365,31 @@ static NSString *AntiAliasingName(NSInteger level) {
     return names[(NSUInteger)level];
 }
 
+/* Re-applies the current in-memory brightness on the underlying player view
+ * (bypassing MediaPlayerController's config persistence) so the renderer marks
+ * a frame ready for redraw even while paused. */
+static void TriggerPostProcessingRedraw(id settingController) {
+    if (!settingController || ![settingController respondsToSelector:@selector(mediaPlayer)]) {
+        return;
+    }
+    id controller = ((id (*)(id, SEL))objc_msgSend)(settingController, @selector(mediaPlayer));
+    if (!controller) {
+        return;
+    }
+    Ivar ivar = class_getInstanceVariable(object_getClass(controller), "_mediaPlayer");
+    if (!ivar) {
+        return;
+    }
+    id playerView = object_getIvar(controller, ivar);
+    if (!playerView
+        || ![playerView respondsToSelector:@selector(colorBrightness)]
+        || ![playerView respondsToSelector:@selector(setColorBrightness:)]) {
+        return;
+    }
+    float brightness = ((float (*)(id, SEL))objc_msgSend)(playerView, @selector(colorBrightness));
+    ((void (*)(id, SEL, float))objc_msgSend)(playerView, @selector(setColorBrightness:), brightness);
+}
+
 /* The app's own single-choice sub-pages (Color Space, Deinterlacing) use plain
  * SettingsBaseController: alloc/init + setItems: + setTitle:. That class has no
  * grouped section header band, which is why they show no blank strip on top.
@@ -397,6 +422,7 @@ static void PushChoicePage(id host, NSString *key, NSString *title,
                 [defaults removeObjectForKey:key];
             }
             [defaults synchronize];
+            TriggerPostProcessingRedraw(weakHost);
             [[weakHost navigationController] popViewControllerAnimated:YES];
         };
         [items addObject:row];
@@ -512,6 +538,7 @@ static void hook_ppRefresh(id self, SEL _cmd) {
                     [defaults removeObjectForKey:key];
                 }
                 [defaults synchronize];
+                TriggerPostProcessingRedraw(weakSelf);
             } forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
